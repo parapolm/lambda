@@ -1,0 +1,65 @@
+# Builds every Lambda function and uploads its code, for CodePipeline
+# (infra/cloudformation/60-pipeline.yaml).
+#
+# Code only. This build's role cannot change a function's configuration, its environment
+# variables or its IAM role — those belong to the CloudFormation templates, so a deploy can
+# never quietly re-point a function at another environment.
+version: 0.2
+
+env:
+  variables:
+    AWS_REGION: ap-southeast-1
+
+phases:
+  install:
+    runtime-versions:
+      nodejs: 22
+    commands:
+      - node --version
+
+  pre_build:
+    commands:
+      - |
+        ACTUAL=$(aws sts get-caller-identity --query Account --output text)
+        echo "account: $ACTUAL (expected $EXPECT_ACCOUNT)"
+        [ "$ACTUAL" = "$EXPECT_ACCOUNT" ] || { echo "WRONG ACCOUNT"; exit 1; }
+
+  build:
+    commands:
+      # build.sh regenerates the copies of shared files from their single source, so building
+      # here is also what proves those copies are still derivable.
+      - |
+        for d in */; do
+          [ -f "${d}index.mjs" ] || continue
+          ./build.sh "${d%/}"
+        done
+        ls -la dist/
+
+  post_build:
+    commands:
+      - |
+        for zip in dist/*.zip; do
+          folder=$(basename "$zip" .zip)
+          fn="hsh-${folder//_/-}"
+          echo "---- $folder -> $fn"
+          aws lambda update-function-code --function-name "$fn" \
+            --zip-file "fileb://$zip" --query LastModified --output text
+          # Wait, so a following upload or the smoke test does not race the update.
+          aws lambda wait function-updated --function-name "$fn"
+        done
+
+      # Proves the deployed code answers, not merely that the upload returned 200.
+      - |
+        api=$(aws cloudformation describe-stacks --stack-name hsh-api \
+          --query "Stacks[0].Outputs[?OutputKey=='ApiBaseUrl'].OutputValue" --output text 2>/dev/null || true)
+        if [ -z "$api" ] || [ "$api" = "None" ]; then
+          echo "no API url available to test against — skipping"; exit 0
+        fi
+        # A protected route must refuse an anonymous caller, and the public one must answer.
+        code=$(curl -s -o /dev/null -w "%{http_code}" "$api/onboarding/application")
+        echo "GET /onboarding/application -> $code (expect 401)"
+        [ "$code" = "401" ] || exit 1
+        code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$api/onboarding/login/start" \
+          -H 'content-type: application/json' -d '{"code":"SMOKETEST"}')
+        echo "POST /onboarding/login/start -> $code (expect 400, a bad code refused)"
+        [ "$code" = "400" ] || exit 1
