@@ -301,6 +301,13 @@ function queueRow(account, app) {
     repliedRequests: review?.stage === 2 ? (review.requests ?? []).filter((r) => r.respondedAt).length : 0,
     repliedFiles: review?.stage === 2
       ? (review.requests ?? []).filter((r) => r.respondedAt).reduce((n, r) => n + (r.files ?? []).length, 0) : 0,
+    // Filed by Sales on the customer's behalf. It arrived the same way a customer's own upload
+    // does and is Compliance's to read, so it belongs in their task list while the application
+    // is still theirs to decide; moving it on clears it, as a customer's reply does.
+    staffFiles: review?.stage === 2
+      ? Object.values(app?.data?.files ?? {}).filter((f) => f?.uploadedByStaff).length
+        + (review.requests ?? []).reduce((n, r) =>
+          n + (r.files ?? []).filter((f) => f?.uploadedByStaff).length, 0) : 0,
     repliedAt: review?.stage === 2 ? review.repliedAt ?? null : null,
     openComments: (review?.comments ?? []).filter((c) => c.open).length,
     approvedAt: review?.decision?.status === "Approved" ? review.decision.at : null,
@@ -489,6 +496,19 @@ async function fileOnBehalf(who, accountId, input) {
   }
   await updateReview(accountId, (review) => {
     review.history.push({ ...stamp(who), what: `${previous ? "Replaced" : "Uploaded"} on the customer's behalf: ${slot}` });
+    // The document we are waiting on may be one we asked the customer for. Filing it here
+    // answers that request as surely as their own upload would: without this the request
+    // stays outstanding against a document that has arrived, and the applicant is left unable
+    // to send their reply — the one thing still owed is the file already sitting above it.
+    const asked = (review.requests ?? []).filter((q) => q.sent && !q.respondedAt && q.slot === slot);
+    const answering = asked[asked.length - 1];
+    if (answering) {
+      answering.files = [...(answering.files ?? []).filter((f) => f.key !== key), {
+        key, name: String(file.name ?? "file").slice(0, 200), size: Number(file.size) || 0,
+        uploadedAt: new Date().toISOString(), uploadedByStaff: who.email,
+      }];
+      review.history.push({ ...stamp(who), what: `Filed against the request for "${answering.doc || slot}" on the customer's behalf` });
+    }
     return review;
   });
   console.log(JSON.stringify({ msg: "staff upload filed", accountId, slot, key, by: who.email }));
@@ -679,8 +699,8 @@ async function submitToSales(who, accountId) {
 /**
  * POST /admin/applications/{accountId}/document-requests
  *   { docs: [{ name, slot?, note? } | "Board resolution", …] }
- * `note` is Compliance's explanation for Sales; it becomes the request text Sales edits and
- * sends. Without one the text falls back to "Please provide: <name>".
+ * `note` is Compliance's explanation for Sales and stays internal; what the applicant reads
+ * beside the document's name is whatever Sales writes, and nothing when it writes nothing.
  * `slot` names the checklist document being asked for, so the file the customer sends back fills
  * that document instead of arriving as an unrelated extra row. Free-text requests have no slot.
  */
@@ -701,8 +721,24 @@ async function addDocumentRequests(who, accountId, input) {
     const s = stamp(who);
     const added = docs.filter((d) => !existing.has(d.name.toLowerCase()));
     if (!added.length) return { error: response(409, { ok: false, error: "Those documents are already waiting to be sent" }) };
-    added.forEach(({ name, slot, note }) => review.requests.push({
-      id: randomUUID(), doc: name, slot, text: note || `Please provide: ${name}`, note, ...s, sent: false, toSales: null }));
+    review.comments = review.comments ?? [];
+    added.forEach(({ name, slot, note }) => {
+      const id = randomUUID();
+      review.requests.push({
+        // What the applicant is told is never what Compliance wrote, and it is not a line this
+        // code invents either. The note is Compliance's reasoning for Sales and lives on the
+        // request and in the document's comments, both internal; what reaches the applicant
+        // beside the document's name is whatever Sales writes, and nothing when it writes
+        // nothing.
+        id, doc: name, slot, text: "", note, ...s, sent: false, toSales: null });
+      // What Compliance wrote when asking for the document opens that document's thread: it is
+      // the first thing said about it, so it is there to read behind the comment icon rather
+      // than only on the row. A request against a checklist document joins that document's
+      // thread; one for a document the list does not have starts its own.
+      if (note) {
+        review.comments.push({ id: randomUUID(), target: slot || `req-${id}`, text: note, ...s, open: true, toSales: null });
+      }
+    });
     review.history.push({ ...s, what: `Requested ${added.length} document${added.length > 1 ? "s" : ""} (waiting for Sales to send)` });
     return review;
   });
@@ -844,6 +880,9 @@ function loginPeople(app, accountType) {
  * Submission page. A request against a document belongs to that document's section and is
  * named by it; one Compliance raised on its own is a document the portal does not list yet.
  */
+const SIGNED_AGREEMENTS_HEADING = "Signed Agreements and Forms";
+const EXTRA_DOCS_HEADING = "Request additional documents";
+
 function requestGroups(app, accountType, pending) {
   const groups = documentGroups(app?.data, accountType);
   const place = (slot) => {
@@ -864,9 +903,12 @@ function requestGroups(app, accountType, pending) {
   for (const q of pending) {
     const at = q.slot ? place(q.slot) : null;
     if (at) add(at.heading, `${at.name} — ${q.text}`);
-    else add("Request additional documents", q.doc && q.doc !== q.text ? `${q.doc} — ${q.text}` : q.text);
+    else add(EXTRA_DOCS_HEADING, q.doc && q.doc !== q.text ? `${q.doc} — ${q.text}` : q.text);
   }
-  return out;
+  // The applicant reads this top to bottom as the order of work: the agreements they must
+  // sign again first, then the documents we are asking for, then anything else we remarked on.
+  const rank = (h) => (h === SIGNED_AGREEMENTS_HEADING ? 0 : h === EXTRA_DOCS_HEADING ? 1 : 2);
+  return out.sort((a, b) => rank(a.heading) - rank(b.heading));
 }
 
 async function sendRequests(who, accountId, input) {
@@ -882,14 +924,39 @@ async function sendRequests(who, accountId, input) {
     const pending = review.requests.filter((q) => q.toSales !== null && !q.sent);
     if (!pending.length) return { error: response(409, { ok: false, error: "There are no requests waiting to be sent" }) };
     const s = stamp(who);
+    // A message written about a document we are asking for in the same breath is what to say
+    // about that ask, not a second thing for the applicant to read. Its wording becomes the
+    // ask's wording and the message itself never travels — otherwise the document is listed
+    // twice, once in Compliance's words and once in the stock line.
+    const about = (q, ask) => q.slot && (q.slot === ask.slot || q.slot === `req-${ask.id}`);
+    const asks = pending.filter((q) => q.kind !== "message");
+    const folded = new Set();
     for (const q of pending) {
+      if (q.kind !== "message") continue;
+      const ask = asks.find((a) => about(q, a));
+      if (!ask) continue;
+      const said = String(q.msg ?? input?.texts?.[q.id] ?? q.text ?? "").trim();
+      if (said) ask.msg = said;
+      folded.add(q);
+    }
+    for (const q of pending) {
+      if (folded.has(q)) continue;
       // The message Sales readied for this request, if it added one; otherwise whatever is
       // in the box right now, and failing both, the wording Compliance drafted.
       const edited = String(q.msg ?? input?.texts?.[q.id] ?? "").trim();
       if (edited && edited !== q.text) { q.orig = q.text; q.text = edited.slice(0, 1000); }
+      // A request raised before the rule above still carries Compliance's wording as its text,
+      // or a stock line this code once wrote. Sales has not replaced it, so it does not go out:
+      // the document's name is the whole of the ask.
+      else if (!edited && q.text && (q.text === q.note || q.text === `Please provide: ${q.doc}`)) {
+        q.orig = q.text; q.text = "";
+      }
       delete q.msg;
       Object.assign(q, { sent: true, sentAt: s.at, sentBy: s.byEmail });
     }
+    // Nothing of a folded message is left behind: it was never sent, and what it said is now
+    // the wording of the ask it was about.
+    if (folded.size) review.requests = review.requests.filter((q) => !folded.has(q));
     // One open ask per document: a new request for the same document replaces the last one
     // rather than standing beside it, so the applicant is not asked twice for one file.
     // An earlier ask they have already answered is left alone — that is a record.
@@ -898,17 +965,19 @@ async function sendRequests(who, accountId, input) {
       review.requests = review.requests.filter((x) =>
         x === q || x.slot !== q.slot || !x.sent || x.respondedAt || (x.files ?? []).length);
     }
-    // A comment Compliance raised on a document is answered by asking the applicant for it:
-    // Sales has acted, so the comment stops reading as new. The wording that went out is the
-    // answer, and the comment stays open until Compliance is satisfied.
+    // A comment Compliance raised on a document is acted on by going to the applicant about
+    // it, so it stops reading as new to Sales. That is all this records: what Sales wrote to
+    // the applicant is between Sales and the applicant, and the other teams are shown none of
+    // it. An answer to Compliance is Sales' own Response, written deliberately. The comment
+    // stays open until Compliance is satisfied either way.
     for (const q of pending) {
       if (!q.slot) continue;
       for (const c of review.comments ?? []) {
-        if (c.target !== q.slot || !c.open || c.toSales === null || c.response) continue;
-        c.response = { text: `Requested from the applicant: “${q.text}”`, at: s.at, byEmail: s.byEmail };
+        if (c.target !== q.slot || !c.open || c.toSales === null || c.response || c.acted) continue;
+        c.acted = { at: s.at, byEmail: s.byEmail, what: q.kind === "message" ? "message" : "request" };
       }
     }
-    sentItems = requestGroups(app, account?.accountType, pending);
+    sentItems = requestGroups(app, account?.accountType, pending.filter((q) => !folded.has(q)));
     review.appStatus = "Info requested";
     review.history.push({ ...s, what: `Sent ${pending.length} request${pending.length > 1 ? "s" : ""} to the applicant` });
     return review;

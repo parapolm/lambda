@@ -114,11 +114,21 @@ function customerStatus(app) {
   };
 }
 
-/** Keeps only file references that belong to this account and match their slot. */
-function checkFiles(accountId, files) {
+/**
+ * Keeps only file references that belong to this account and match their slot.
+ *
+ * A file sent in reply to a request is the exception: it is uploaded under the request
+ * (`req-<id>-<fileId>/`) and then filed under the document it answers, so its key never
+ * matches the slot it ends up in. Such a file is still trusted, because it is the one the
+ * server itself stored — `current` is what is on the record, so a key that matches it was
+ * not chosen by the caller.
+ */
+function checkFiles(accountId, files, current) {
   const errors = [];
+  const stored = current?.files ?? {};
   for (const [slot, ref] of Object.entries(files ?? {})) {
     if (!isValidSlot(slot)) errors.push(`unknown file slot: ${slot}`);
+    else if (ref?.key === stored[slot]?.key) continue;
     else if (!ref?.key?.startsWith(`accounts/${accountId}/${slot}/`)) errors.push(`invalid file for ${slot}`);
   }
   return errors;
@@ -149,6 +159,76 @@ function dropEmptyKeys(value, path = "", found = []) {
   return found;
 }
 
+/**
+ * Whether the customer may still change their answers. A submitted application is read-only,
+ * but while we are waiting on something from them the form reopens: the agreements they sign
+ * are printed from these answers, so a wrong detail has to be correctable before the re-upload.
+ */
+function editsOpen(app) {
+  if (app?.status !== "SUBMITTED" || app.review?.appStatus !== "Info requested") return false;
+  return (app.review.requests ?? []).some((q) => q.sent && !q.respondedAt);
+}
+
+/** How many changed fields we name to the reviewer before saying "and N more". */
+const MAX_EDITS_LISTED = 40;
+
+/** Section names, so the reviewer reads "Business Profile" rather than `company.legalName`. */
+const SECTION_NAMES = {
+  company: "Business Profile",
+  person: "Applicant Details",
+  kyc: "KYC Questionnaire",
+  kycGroups: "KYC Questionnaire",
+  signers: "Signatories & Signing Conditions",
+  signingConditions: "Signatories & Signing Conditions",
+  signingRemark: "Signatories & Signing Conditions",
+  agreementConditions: "Agreement Signing Conditions",
+  csas: "Customer Self Administrator (CSA)",
+  traders: "Authorised Traders",
+  ssi: "Standard Settlement Instructions",
+  shareholders: "Shareholders",
+  extraDocs: "Supporting Documents",
+  files: "Documents",
+};
+
+/** "company.legalName" -> "Business Profile — company.legalName". */
+const editLabel = (path) => {
+  const section = SECTION_NAMES[path.split(/[.[]/)[0]];
+  return section ? `${section} — ${path}` : path;
+};
+
+/**
+ * The leaf paths whose value differs between two versions of the application data. Objects and
+ * arrays are walked so a changed name inside one signatory is reported as that signatory, not as
+ * the whole list; a value that is only reshaped (an empty string where there was nothing) is not
+ * a change the reviewer needs to see.
+ */
+function changedFields(before, after, path = "", found = []) {
+  if (found.length > MAX_EDITS_LISTED) return found;
+  const blank = (v) => v === undefined || v === null || v === "";
+  if (blank(before) && blank(after)) return found;
+  const bothObjects = before && after && typeof before === "object" && typeof after === "object"
+    && Array.isArray(before) === Array.isArray(after);
+  if (!bothObjects) {
+    if (JSON.stringify(before ?? null) !== JSON.stringify(after ?? null)) found.push(path || "(root)");
+    return found;
+  }
+  if (Array.isArray(before)) {
+    const n = Math.max(before.length, after.length);
+    for (let i = 0; i < n; i += 1) changedFields(before[i], after[i], `${path}[${i + 1}]`, found);
+    return found;
+  }
+  for (const k of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    changedFields(before[k], after[k], path ? `${path}.${k}` : k, found);
+  }
+  return found;
+}
+
+/** Autosave runs on every pause in typing, so each save adds to the list rather than replacing it. */
+function mergeEdits(previous, paths, at) {
+  const fields = [...new Set([...(previous?.fields ?? []), ...paths])].slice(0, MAX_EDITS_LISTED + 1);
+  return { fields, at };
+}
+
 // PUT /onboarding/application  { data, version }
 async function saveApplication(who, input) {
   const data = input?.data;
@@ -162,12 +242,16 @@ async function saveApplication(who, input) {
   if (Buffer.byteLength(JSON.stringify(data)) > MAX_DATA_BYTES) {
     return response(413, { ok: false, error: "Application data is too large" });
   }
-  const errors = checkFiles(who.accountId, data.files);
-  if (errors.length) return response(400, { ok: false, errors });
-
   const loaded = await load(who.accountId);
   const current = loaded.app;
-  if (current.status !== "DRAFT") {
+  const errors = checkFiles(who.accountId, data.files, current.data);
+  if (errors.length) return response(400, { ok: false, errors });
+
+  // A submitted application is frozen — except while we have asked the customer for something.
+  // A document we ask them to sign again is printed from these answers, so if the detail on it
+  // was wrong, correcting it here is the only way the new copy can be right.
+  const reopened = current.status !== "DRAFT" && editsOpen(current);
+  if (current.status !== "DRAFT" && !reopened) {
     return response(409, { ok: false, error: "This application has already been submitted" });
   }
   // Optimistic locking: two open tabs can't silently overwrite each other.
@@ -180,6 +264,11 @@ async function saveApplication(who, input) {
     ...current, data, version: current.version + 1, updatedAt: now, updatedBy: who.sub,
     accountType: loaded.account.accountType, // snapshot of the type the application was filled for
   };
+  // Edited after submitting: remember what moved, so the reviewer who asked for the document
+  // is told which answers changed under them rather than having to re-read the whole form.
+  if (reopened) {
+    next.customerEdits = mergeEdits(current.customerEdits, changedFields(current.data, data), now);
+  }
   next.createdAt ??= now;
   try {
     await ddb.send(
@@ -247,7 +336,10 @@ async function fileUrl(who, event) {
 function openRequest(app, slot) {
   const r = app?.review;
   if (app?.status !== "SUBMITTED" || r?.appStatus !== "Info requested") return null;
-  return (r.requests ?? []).find((q) => q.sent && !q.respondedAt && slot.startsWith(`req-${q.id}-`)) ?? null;
+  // An ask answered once still takes a file while the application is open for answers: the
+  // customer may have sent the wrong copy, or we may have asked for the document again.
+  // Sending the new file is what closes it, so the ask reopens when one is attached.
+  return (r.requests ?? []).find((q) => q.sent && slot.startsWith(`req-${q.id}-`)) ?? null;
 }
 
 /** Updates the review state with the same optimistic lock the admin console uses (`review.rev`). */
@@ -302,6 +394,9 @@ async function requestFile(who, input) {
         key, name: String(input.file.name ?? "file").slice(0, 200), size: Number(input.file.size) || 0,
         contentType: String(input.file.contentType ?? ""), uploadedAt: new Date().toISOString(),
       });
+      // A new file against an ask already answered makes it something to send again, so it
+      // goes back to being outstanding and travels with the next response.
+      q.respondedAt = null;
     }
     return review;
   });
@@ -348,6 +443,15 @@ async function attachAnsweredFiles(accountId, pairs) {
   }));
 }
 
+/** The edit list has been reported to the reviewer; the next round of asks starts a new one. */
+async function clearCustomerEdits(accountId) {
+  await ddb.send(new UpdateCommand({
+    TableName: TABLE_NAME,
+    Key: { accountId },
+    UpdateExpression: "REMOVE customerEdits",
+  })).catch((err) => console.error(JSON.stringify({ msg: "clearing customer edits failed", accountId, error: err.message })));
+}
+
 // POST /onboarding/application/respond  — the customer has answered every request
 async function respond(who) {
   const loaded = await load(who.accountId);
@@ -356,6 +460,7 @@ async function respond(who) {
     return response(409, { ok: false, error: "There is nothing to respond to" });
   }
   let answered = [];
+  const edited = app.customerEdits?.fields ?? [];
   const r = await updateReview(who.accountId, app, (review) => {
     const open = review.requests.filter((q) => q.sent && !q.respondedAt);
     // An older ask for a document the applicant has already answered is satisfied by that
@@ -368,10 +473,23 @@ async function respond(who) {
     answered = answeredSlots(open);
     review.appStatus = "Under review";
     review.repliedAt = at;
-    review.history = [...(review.history ?? []), { what: `Customer sent ${open.length} requested item${open.length > 1 ? "s" : ""}`, at, byEmail: who.email ?? "Customer", byTeam: "Customer" }];
+    const by = { at, byEmail: who.email ?? "Customer", byTeam: "Customer" };
+    review.history = [...(review.history ?? []), { what: `Customer sent ${open.length} requested item${open.length > 1 ? "s" : ""}`, ...by }];
+    // Answers they corrected before re-submitting. The agreements are printed from these, so
+    // the entry names the fields: a reviewer re-reading the re-uploaded document can see at a
+    // glance which detail on it is meant to have changed.
+    if (edited.length) {
+      const shown = edited.slice(0, MAX_EDITS_LISTED).map(editLabel);
+      const more = edited.length - shown.length;
+      review.history.push({
+        what: `Customer updated ${edited.length} answer${edited.length > 1 ? "s" : ""} before re-submitting: ${shown.join("; ")}${more > 0 ? ` and ${more} more` : ""}`,
+        ...by,
+      });
+    }
     return review;
   });
   if (r.error) return r.error;
+  if (edited.length) await clearCustomerEdits(who.accountId);
   await attachAnsweredFiles(who.accountId, answered);
   const data = { ...app.data, files: { ...app.data.files } };
   for (const { slot, file } of answered) data.files[slot] = file;
